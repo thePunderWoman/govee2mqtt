@@ -21,7 +21,9 @@ on:
       - ".dockerignore"
 
 env:
+  REGISTRY_PREFIX: ghcr.io/thepunderwoman
   IMAGE: ghcr.io/thepunderwoman/govee2mqtt
+  ADDON_IMAGE_NAME: govee2mqtt-addon
 
 jobs:
   build:
@@ -146,69 +148,127 @@ jobs:
       - name: Inspect image
         run: |
           docker buildx imagetools inspect ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
-  addon:
-    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+  # The Home Assistant add-on wraps the core image above. It is built with
+  # the composable home-assistant/builder actions; the legacy
+  # home-assistant/builder action is deprecated and can no longer verify
+  # the base image signatures.
+  addon-prepare:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      name: ${{ steps.info.outputs.name }}
+      description: ${{ steps.info.outputs.description }}
+      url: ${{ steps.info.outputs.url }}
+      govee2mqtt_image: ${{ steps.source.outputs.image }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      publish: ${{ steps.info.outputs.publish }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+      - name: Apply tag to version
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        run: TAG_NAME="${GITHUB_REF_NAME}" ./scripts/apply-tag.sh
+      - name: Read add-on info
+        id: info
+        run: |
+          get() { sed -n "s/^$1: *\"\{0,1\}\([^\"]*\)\"\{0,1\} *$/\1/p" addon/config.yaml | head -1; }
+          {
+            echo "version=$(get version)"
+            echo "name=$(get name)"
+            echo "description=$(get description)"
+            echo "url=$(get url)"
+            echo "publish=${{ github.event_name == 'push' && github.ref_type == 'tag' }}"
+          } | tee -a "$GITHUB_OUTPUT"
+      - name: Choose core image
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="${IMAGE}:latest"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            image="${IMAGE}:${GITHUB_REF_NAME}"
+          elif ! echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 \
+               || ! docker buildx imagetools inspect "${image}" >/dev/null 2>&1; then
+            # A PR test build only checks the add-on packaging. Before this
+            # repository has published its first core image, borrow
+            # upstream's so the check can still run.
+            echo "::warning::${image} not found; test build uses ghcr.io/wez/govee2mqtt:latest"
+            image="ghcr.io/wez/govee2mqtt:latest"
+          fi
+          echo "image=${image}" | tee -a "$GITHUB_OUTPUT"
+      - name: Prepare build matrix
+        id: matrix
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@2026.09.0
+        with:
+          architectures: '["amd64", "aarch64"]'
+          image-name: ${{ env.ADDON_IMAGE_NAME }}
+          registry-prefix: ${{ env.REGISTRY_PREFIX }}
+
+  addon:
     needs:
+      - addon-prepare
       - merge
+    # Always run for PRs (merge is skipped there); for pushes, only for
+    # release tags, after the core image has been published.
+    if: |
+      always() && needs.addon-prepare.result == 'success' &&
+      (github.event_name == 'pull_request' ||
+       (github.ref_type == 'tag' && needs.merge.result == 'success'))
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       id-token: write
       packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.addon-prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v6
-      - name: Login to GHCR
-        uses: docker/login-action@v4
         with:
-          registry: https://ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Apply tag to version
-        run: ./scripts/apply-tag.sh
-      - name: Build and Publish Home Assistant Add On
-        uses: home-assistant/builder@2026.02.1
+          persist-credentials: false
+      - name: Build add-on image
+        uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
-          args: |
-            --amd64 \
-            --aarch64 \
-            --cosign \
-            --target /data/addon
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          context: ./addon
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ needs.addon-prepare.outputs.version }}
+            latest
+          build-args: |
+            GOVEE2MQTT_IMAGE=${{ needs.addon-prepare.outputs.govee2mqtt_image }}
+          labels: |
+            io.hass.type=addon
+            io.hass.name=${{ needs.addon-prepare.outputs.name }}
+            io.hass.description=${{ needs.addon-prepare.outputs.description }}
+            io.hass.url=${{ needs.addon-prepare.outputs.url }}
+          cosign-base-verify: ghcr.io/home-assistant/base-debian:bookworm
+          cosign-base-identity: https://github.com/home-assistant/docker-base/.*
+          push: ${{ needs.addon-prepare.outputs.publish }}
+          skip-existing: ${{ needs.addon-prepare.outputs.publish == 'true' && needs.addon-prepare.outputs.version || '' }}
+          version: ${{ needs.addon-prepare.outputs.version }}
 
-  test-addon:
-    if: ${{ ! ( github.event_name == 'push' && github.ref_type == 'tag' ) }}
-    runs-on: ubuntu-latest
+  addon-manifest:
     needs:
-      # Note! Despite the dependency edge here to the build steps above,
-      # this test-addon build flow will build the addon from the latest
-      # images that were published to ghcr.io, which is NOT the ones we
-      # build here because we don't push those when we trigger the conditions
-      # for this to build.
-      # Thats "OK" because the addon build doesn't actually run anything
-      # from that container image.
-      # The test-addon flow is validating that the addon build configuration
-      # looks plausible, so the prior image should be sufficient for that.
-      # If you are reading this and know how to get the bits above funnelled
-      # into the hass build below, and it isn't eye-bleedingly-gnarly, then
-      # please submit a PR!
-      - build
+      - addon-prepare
+      - addon
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
     permissions:
-      contents: read
       id-token: write
-      packages: read
+      packages: write
     steps:
-      - uses: actions/checkout@v6
-      - name: Login to GHCR
-        uses: docker/login-action@v4
+      - name: Publish multi-arch add-on manifest
+        uses: home-assistant/builder/actions/publish-multi-arch-manifest@2026.09.0
         with:
-          registry: https://ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Test Build Home Assistant Add On
-        uses: home-assistant/builder@2026.02.1
-        with:
-          args: |
-            --test \
-            --amd64 \
-            --aarch64 \
-            --cosign \
-            --target /data/addon
+          architectures: '["amd64", "aarch64"]'
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          image-name: ${{ env.ADDON_IMAGE_NAME }}
+          registry-prefix: ${{ env.REGISTRY_PREFIX }}
+          image-tags: |
+            ${{ needs.addon-prepare.outputs.version }}
+            latest
+          skip-existing: ${{ needs.addon-prepare.outputs.version }}
