@@ -3,7 +3,7 @@ image: ghcr.io/thepunderwoman/govee2mqtt-{arch}
 version: "2026.03.25-ab9deb66"
 slug: govee2mqtt
 description: Control Govee Devices
-url: https://github.com/thePunderWoman/govee2mqtt
+url: https://github.com/thePunderWoman/govee2mqtt-fork
 arch:
   - amd64
   - aarch64
